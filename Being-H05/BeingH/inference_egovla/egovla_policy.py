@@ -417,7 +417,7 @@ class EgoVLACompatibleBeingHPolicy:
     def from_beingh_action(self, result: Mapping[str, Any]) -> dict[str, Any]:
         first_action_key = self.policy.data_config.ACTION_KEYS[0]
         model_horizon = np.asarray(result[first_action_key]).shape[0]
-        pred_actions = np.zeros((model_horizon, self.output_action_dim), dtype=np.float32)
+        pred_actions = self._empty_egovla_action(model_horizon)
         self._fill_egovla_48_action(pred_actions, result)
 
         output = {self.output_key: pred_actions[None] if self.keep_batch_dim else pred_actions}
@@ -425,6 +425,14 @@ class EgoVLACompatibleBeingHPolicy:
             action_unified = np.asarray(result["action_unified"], dtype=np.float32)
             output["action_unified"] = action_unified[None] if self.keep_batch_dim else action_unified
         return output
+
+    @staticmethod
+    def _empty_egovla_action(horizon: int) -> np.ndarray:
+        action = np.zeros((horizon, 48), dtype=np.float32)
+        identity_6d = np.array([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], dtype=np.float32)
+        action[:, 6:12] = identity_6d
+        action[:, 12:18] = identity_6d
+        return action
 
     def _fill_egovla_48_action(self, target: np.ndarray, result: Mapping[str, Any]) -> None:
         trans_key = self._find_first_action_key(("eef_position", "position"))
@@ -530,15 +538,28 @@ class EgoVLACompatibleBeingHPolicy:
     def _as_relative_action(self, action_key: str, value: Any) -> np.ndarray:
         action = np.asarray(value, dtype=np.float32)
         action_meta = getattr(self.policy.metadata.modalities.action, action_key.split(".", 1)[1], None)
-        if action_meta is None or not bool(action_meta.absolute):
+        if action_meta is None:
+            raise ValueError(f"Cannot verify whether {action_key!r} is relative: missing action metadata")
+        if not bool(action_meta.absolute):
             return action
 
         state_key = self.action_state_keys.get(action_key)
-        if state_key is None or state_key not in self._last_state_by_key:
-            return action
+        if state_key is None:
+            raise ValueError(
+                f"{action_key!r} is marked absolute in metadata, but no action_state_keys mapping "
+                "is available to convert it to a relative delta"
+            )
+        if state_key not in self._last_state_by_key:
+            raise ValueError(
+                f"{action_key!r} is marked absolute and maps to {state_key!r}, "
+                "but the current converted observation does not contain that state"
+            )
         state = self._last_state_by_key[state_key]
         if state.shape[-1] != action.shape[-1]:
-            return action
+            raise ValueError(
+                f"Cannot convert absolute {action_key!r} to relative delta: "
+                f"action dim {action.shape[-1]} != state dim {state.shape[-1]} for {state_key!r}"
+            )
         return action - state.reshape(1, -1)
 
     def infer(self, obs: Dict[str, Any]) -> Dict[str, Any]:
