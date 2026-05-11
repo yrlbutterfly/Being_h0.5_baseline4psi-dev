@@ -7,10 +7,20 @@ DATASET_REGISTRY = {
     'libero_posttrain': LeRobotIterableDataset,
     'robocasa_human_posttrain': LeRobotIterableDataset,
     'uni_posttrain': LeRobotIterableDataset,
+    'psi_robot_posttrain': LeRobotIterableDataset,
 }
 
 
 DATASET_INFO = {
+    'psi_robot_posttrain': {
+        'psi_debug': {
+            'dataset_path': r"C:\Users\rovanji\Desktop\debug",
+            'embodiment': 'PSI_ROBOT',
+            'embodiment_tag': 'psi_robot',
+            'subtask': 'psi_debug',
+        },
+    },
+
     'libero_posttrain': {
         'libero_spatial': {
             'dataset_path': "/share/dataset/beingh_posttrain/libero/IPEC-COMMUNITY/libero_spatial_no_noops_1.0.0_lerobot",

@@ -279,7 +279,123 @@ class RobocasaHumanDataConfig(BaseDataConfig):
         return ComposedModalityTransform(transforms=transforms)
 
 
+class PsiRobotDataConfig(BaseDataConfig):
+    """Native PsiRobot dual-arm + Ruiyan-hand deployment configuration.
+
+    This config matches the real robot interface directly instead of using the
+    EgoVLA 48D transport vector:
+      - head/chest RGB cameras
+      - left/right wrist EEF pose in camera frame
+      - left/right Ruiyan hand 6-joint state/action
+
+    Unified slots follow docs/unified_action_space.md.
+    """
+
+    VIDEO_KEYS = ["video.head_view", "video.chest_view"]
+    VIDEO_SOURCE_COLUMNS = {
+        "video.head_view": "observation.images.image",
+        "video.chest_view": "observation.images.breast_image",
+    }
+
+    STATE_KEYS = [
+        "state.eef_position",
+        "state.eef_rotation",
+        "state.dexhand_position",
+        "state.left_eef_position",
+        "state.left_eef_rotation",
+        "state.left_dexhand_position",
+    ]
+    ACTION_KEYS = [
+        "action.eef_position",
+        "action.eef_rotation",
+        "action.dexhand_position",
+        "action.left_eef_position",
+        "action.left_eef_rotation",
+        "action.left_dexhand_position",
+    ]
+
+    LANGUAGE_KEYS = ["language.instruction"]
+
+    UNIFIED_MAPPING: Dict[str, Tuple[int, int]] = {
+        # Right / canonical arm.
+        "state.eef_position": (0, 3),
+        "state.eef_rotation": (3, 6),
+        "state.dexhand_position": (20, 26),
+        "action.eef_position": (0, 3),
+        "action.eef_rotation": (3, 6),
+        "action.dexhand_position": (20, 26),
+
+        # Left arm.
+        "state.left_eef_position": (9, 12),
+        "state.left_eef_rotation": (12, 15),
+        "state.left_dexhand_position": (32, 38),
+        "action.left_eef_position": (9, 12),
+        "action.left_eef_rotation": (12, 15),
+        "action.left_dexhand_position": (32, 38),
+    }
+
+    state_normalization_modes = {}
+    action_normalization_modes = {}
+
+    def get_feature_meta(self):
+        return {
+            "state.eef_position": ("right wrist EEF xyz in camera frame", 3),
+            "state.eef_rotation": ("right wrist EEF axis-angle in camera frame", 3),
+            "state.dexhand_position": ("right Ruiyan hand 6 joints", 6),
+            "state.left_eef_position": ("left wrist EEF xyz in camera frame", 3),
+            "state.left_eef_rotation": ("left wrist EEF axis-angle in camera frame", 3),
+            "state.left_dexhand_position": ("left Ruiyan hand 6 joints", 6),
+            "action.eef_position": ("right wrist EEF relative xyz", 3),
+            "action.eef_rotation": ("right wrist EEF relative axis-angle", 3),
+            "action.dexhand_position": ("right Ruiyan hand absolute 6 joint target", 6),
+            "action.left_eef_position": ("left wrist EEF relative xyz", 3),
+            "action.left_eef_rotation": ("left wrist EEF relative axis-angle", 3),
+            "action.left_dexhand_position": ("left Ruiyan hand absolute 6 joint target", 6),
+        }
+
+    def define_modalities(self) -> Dict[str, ModalityDef]:
+        # Raw PsiRealWorld observation.state/action 38D layout:
+        #   0:3   left eef position / relative xyz delta
+        #   3:6   right eef position / relative xyz delta
+        #   6:9   left eef axis-angle rotation / relative axis-angle delta
+        #   9:12  right eef axis-angle rotation / relative axis-angle delta
+        #   12:18 left Ruiyan hand 6 joints / absolute target
+        #   18:24 right Ruiyan hand 6 joints / absolute target
+        #   24:31 left arm 7 joints / absolute target, intentionally ignored
+        #   31:38 right arm 7 joints / absolute target, intentionally ignored
+        modalities = {
+            "language.instruction": ModalityDef(source_column="task_index", start=0, end=0),
+
+            "state.left_eef_position": ModalityDef(source_column="observation.state", start=0, end=3),
+            "state.eef_position": ModalityDef(source_column="observation.state", start=3, end=6),
+            "state.left_eef_rotation": ModalityDef(source_column="observation.state", start=6, end=9, rotation_type="axis_angle"),
+            "state.eef_rotation": ModalityDef(source_column="observation.state", start=9, end=12, rotation_type="axis_angle"),
+            "state.left_dexhand_position": ModalityDef(source_column="observation.state", start=12, end=18),
+            "state.dexhand_position": ModalityDef(source_column="observation.state", start=18, end=24),
+
+            "action.left_eef_position": ModalityDef(source_column="action", start=0, end=3, absolute=False),
+            "action.eef_position": ModalityDef(source_column="action", start=3, end=6, absolute=False),
+            "action.left_eef_rotation": ModalityDef(source_column="action", start=6, end=9, absolute=False, rotation_type="axis_angle"),
+            "action.eef_rotation": ModalityDef(source_column="action", start=9, end=12, absolute=False, rotation_type="axis_angle"),
+            "action.left_dexhand_position": ModalityDef(source_column="action", start=12, end=18),
+            "action.dexhand_position": ModalityDef(source_column="action", start=18, end=24),
+        }
+        modalities = self.add_video_modality(modalities)
+        return modalities
+
+    def get_transforms(self) -> ModalityTransform:
+        transforms = [
+            StateActionToTensor(apply_to=self.STATE_KEYS),
+            StateActionTransform(apply_to=self.STATE_KEYS),
+
+            StateActionToTensor(apply_to=self.ACTION_KEYS),
+            StateActionTransform(apply_to=self.ACTION_KEYS),
+        ]
+        return ComposedModalityTransform(transforms=transforms)
+
+
 DATA_CONFIG_MAP = {
     "libero_nonorm": LiberoNoNormDataConfig,
     "robocasa_human": RobocasaHumanDataConfig,
+    "psi_robot": PsiRobotDataConfig,
 }
