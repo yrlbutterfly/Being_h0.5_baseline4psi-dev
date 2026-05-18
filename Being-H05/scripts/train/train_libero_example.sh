@@ -7,9 +7,9 @@ export NCCL_IB_DISABLE=0
 export NO_ALBUMENTATIONS_UPDATE=1
 
 # ============ Model and Data Paths ============
-PRETRAIN_MODEL="/path/to/InternVL3_5-2B"
-EXPERT_MODEL="/path/to/Qwen3-0.6B"
-RESUME_ROOT="/path/to/model_zoo/" # root path for pretrained Being-H05 models
+PRETRAIN_MODEL="/share_data/yanruilin/models/InternVL3_5-2B"
+EXPERT_MODEL="/share_data/yanruilin/models/Qwen3-0.6B"
+RESUME_ROOT="/share_data/louwenjie/Being_h0.5_baseline4psi/Being-H05" # root path for pretrained Being-H05 models
 RESUME_MODEL="Being-H05-2B"
 RESUME_PATH="${RESUME_ROOT}/${RESUME_MODEL}"
 EMBODIMENT="libero"

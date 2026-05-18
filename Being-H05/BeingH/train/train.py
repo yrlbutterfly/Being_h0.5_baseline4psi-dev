@@ -6,6 +6,7 @@
 
 import functools
 import gc
+import copy
 import json
 import logging
 import os
@@ -396,6 +397,18 @@ class TrainingArguments(TrainingArguments):
         default=False,
         metadata={"help": "Save merged statistics across all dataset variants (default: nested format for backward compatibility)."}
     )
+    validation_num_episodes: int = field(
+        default=0,
+        metadata={"help": "Number of episodes held out for validation. 0 disables validation."}
+    )
+    validation_seed: int = field(
+        default=42,
+        metadata={"help": "Seed used to choose validation episodes."}
+    )
+    validation_eval_steps_per_gpu: int = field(
+        default=-1,
+        metadata={"help": "Number of validation frame-step samples evaluated per GPU at each validation run. -1 evaluates the full validation split."}
+    )
 
 # ==============================================================================
 # Helper Functions
@@ -423,6 +436,85 @@ def setup_tensorboard(logging_dir: str, checkpoint_name: str, rank: int) -> Opti
     tz = pytz.timezone('Asia/Shanghai')
     timestamp = datetime.now(tz).strftime(f"%Y-%m-%d-%H_{checkpoint_name}")
     return SummaryWriter(log_dir=f'{logging_dir}/{timestamp}')
+
+
+def add_validation_split_to_meta(dataset_meta, training_args: TrainingArguments, split: str):
+    """Return an isolated dataset config with train/val split controls attached."""
+    split_meta = copy.deepcopy(dataset_meta)
+    for dataset_args in split_meta.values():
+        dataset_args["validation_num_episodes"] = training_args.validation_num_episodes
+        dataset_args["validation_seed"] = training_args.validation_seed
+        dataset_args["validation_split"] = split
+    return split_meta
+
+
+def get_local_validation_steps(val_dataset: PackedDataset) -> int:
+    """Count frame-step samples assigned to this rank across validation datasets."""
+    local_steps = 0
+    for grouped_dataset in val_dataset.grouped_datasets:
+        local_indices = getattr(grouped_dataset, "episode_idxs_per_rank", None)
+        if local_indices is not None:
+            local_steps += len(local_indices)
+    return local_steps
+
+
+@torch.no_grad()
+def run_validation(fsdp_model, val_loader, training_args: TrainingArguments, device, world_size, curr_step, logger, tb_writer, local_eval_steps: int):
+    if val_loader is None or training_args.validation_num_episodes <= 0 or local_eval_steps <= 0:
+        return
+
+    fsdp_model.eval()
+    metric_sums = torch.zeros(4, dtype=torch.float64, device=device)
+    local_seen_samples = 0
+
+    if dist.get_rank() == 0:
+        logger.info(
+            f"validation start | step: {curr_step:07d} | "
+            f"heldout_episodes: {training_args.validation_num_episodes} | "
+            f"eval_steps_per_gpu: {local_eval_steps}"
+        )
+
+    for data in val_loader:
+        data = data.cuda(device).to_dict()
+        with torch.amp.autocast("cuda", enabled=True, dtype=torch.bfloat16):
+            loss_dict = fsdp_model(**data)
+            action_loss = loss_dict["action_loss"]
+            und_loss = loss_dict["und_loss"]
+            total_loss = action_loss + und_loss
+
+        batch_samples = data.get("num_gen_samples", 1)
+        metric_sums[0] += total_loss.detach().double() * batch_samples
+        metric_sums[1] += action_loss.detach().double() * batch_samples
+        metric_sums[2] += und_loss.detach().double() * batch_samples
+        metric_sums[3] += batch_samples
+        local_seen_samples += batch_samples
+
+        if local_seen_samples >= local_eval_steps:
+            break
+
+    dist.all_reduce(metric_sums, op=dist.ReduceOp.SUM)
+    count = metric_sums[3].item()
+    if count > 0:
+        val_loss = (metric_sums[0] / count).item()
+        val_action_loss = (metric_sums[1] / count).item()
+        val_und_loss = (metric_sums[2] / count).item()
+
+        if dist.get_rank() == 0:
+            logger.info(
+                f"validation | step: {curr_step:07d} | "
+                f"loss: {val_loss:.4f} | "
+                f"act_loss: {val_action_loss:.4f} | "
+                f"und_loss: {val_und_loss:.4f} | "
+                f"samples: {int(count)} | "
+                f"eval_steps_per_gpu: {local_eval_steps}"
+            )
+
+        if tb_writer is not None:
+            tb_writer.add_scalar("val/loss", val_loss, curr_step)
+            tb_writer.add_scalar("val/action_loss", val_action_loss, curr_step)
+            tb_writer.add_scalar("val/und_loss", val_und_loss, curr_step)
+
+    fsdp_model.train()
 
 
 def resolve_checkpoint_path(training_args: TrainingArguments, logger: logging.Logger):
@@ -971,11 +1063,22 @@ def main():
         override_stats_path = data_args.override_stats_path
     )
     
+    train_dataset_meta = (
+        add_validation_split_to_meta(dataset_meta, training_args, "train")
+        if training_args.validation_num_episodes > 0
+        else copy.deepcopy(dataset_meta)
+    )
+    val_dataset_meta = (
+        add_validation_split_to_meta(dataset_meta, training_args, "val")
+        if training_args.validation_num_episodes > 0
+        else None
+    )
+
     # Create training dataset
     train_dataset = PackedDataset(
         tokenizer=tokenizer,
         template_name=data_args.conv_style,
-        grouped_dataset_meta=dataset_meta,
+        grouped_dataset_meta=train_dataset_meta,
         robot_config=robot_dataset_config,
         special_tokens=new_token_ids,
         force_image_size=data_args.force_image_size,
@@ -993,6 +1096,58 @@ def main():
         is_train=True,
         logger=logger,
     )
+
+    val_loader = None
+    validation_local_steps = 0
+    if training_args.validation_num_episodes > 0:
+        val_robot_dataset_config = copy.deepcopy(robot_dataset_config)
+        val_robot_dataset_config.vit_dropout_prob = 0
+        val_robot_dataset_config.state_dropout_prob = 0
+        val_dataset = PackedDataset(
+            tokenizer=tokenizer,
+            template_name=data_args.conv_style,
+            grouped_dataset_meta=val_dataset_meta,
+            robot_config=val_robot_dataset_config,
+            special_tokens=new_token_ids,
+            force_image_size=data_args.force_image_size,
+            img_patch_size=config.vit_config.patch_size,
+            img_downsample_ratio=data_args.down_sample_ratio,
+            expected_num_tokens=training_args.expected_num_tokens,
+            max_num_tokens_per_sample=training_args.max_num_tokens_per_sample,
+            max_num_tokens=training_args.max_num_tokens,
+            max_buffer_size=training_args.max_buffer_size,
+            prefer_buffer_before=training_args.prefer_buffer_before,
+            attn_mode=model_args.attn_mode,
+            local_rank=dist.get_rank(),
+            world_size=world_size,
+            num_workers=training_args.num_workers,
+            is_train=False,
+            logger=logger,
+        )
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=1,
+            num_workers=0,
+            pin_memory=True,
+            collate_fn=collate_wrapper(),
+            drop_last=False,
+            prefetch_factor=None,
+            persistent_workers=False,
+            multiprocessing_context=None,
+        )
+        local_validation_steps = get_local_validation_steps(val_dataset)
+        if training_args.validation_eval_steps_per_gpu < 0:
+            validation_local_steps = local_validation_steps
+        else:
+            validation_local_steps = min(
+                training_args.validation_eval_steps_per_gpu,
+                local_validation_steps,
+            )
+        if dist.get_rank() == 0:
+            logger.info(
+                f"Validation eval budget per GPU: {validation_local_steps} frame-step samples "
+                f"(requested={training_args.validation_eval_steps_per_gpu}; -1 means full local validation split)."
+            )
 
     apply_model_freezing(model, training_args, mllm_layer_names, num_old_tokens, logger)
 
@@ -1073,6 +1228,7 @@ def main():
         )
 
     fsdp_model.train()
+    eval_interval = int(training_args.eval_steps or 0)
 
     logger.info(f"Starting training from step {train_step} to {training_args.max_steps}")
     loop_start_time = time() 
@@ -1184,6 +1340,19 @@ def main():
                 # Clear accumulators after logging
                 accum_action_loss = 0.
                 accum_ce_loss = 0.
+
+            if curr_step > 0 and eval_interval > 0 and curr_step % eval_interval == 0:
+                run_validation(
+                    fsdp_model=fsdp_model,
+                    val_loader=val_loader,
+                    training_args=training_args,
+                    device=device,
+                    world_size=world_size,
+                    curr_step=curr_step,
+                    logger=logger,
+                    tb_writer=tb_writer,
+                    local_eval_steps=validation_local_steps,
+                )
                 
             if curr_step > training_args.save_steps_start and curr_step % training_args.save_steps == 0:
                 # Get dataset name for metadata copying

@@ -85,3 +85,6 @@ Icon?
 # Deployment
 .vercel
 .netlify
+
+outputs/
+beingh_eval_ep0_1_2/

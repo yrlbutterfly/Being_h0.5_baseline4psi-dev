@@ -6,7 +6,7 @@ psi_robot_posttrain:
   embodiment_tags:
   - "new_embodiment"
   sampling_strategy: "step"
-  video_backend: "torchvision_av"
+  video_backend: "decord"
   vit_transform_args:
     type: "beingh"
     normalize_type: "imagenet"

@@ -1,0 +1,21 @@
+psi_realworld_posttrain:
+  dataset_names:
+  - psi_realworld_0501
+  data_config_names:
+  - "psi_realworld"
+  embodiment_tags:
+  - "new_embodiment"
+  sampling_strategy: "step"
+  video_backend: "torchvision_av"
+  vit_transform_args:
+    type: "beingh"
+    normalize_type: "imagenet"
+    use_color_jitter: true
+  frame_step_size:
+  - 1
+  num_used_episodes_per_task:
+  - -1
+  num_used_episodes_per_dataset:
+  - -1
+  num_used_frames_per_dataset:
+  - -1

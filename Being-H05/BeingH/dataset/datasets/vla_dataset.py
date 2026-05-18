@@ -168,6 +168,9 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
         action_chunk_length=16,
         override_stats_path: Optional[str] = None,
         stats_level: str = 'auto',  # 'auto', 'task', or 'embodiment' for hierarchical stats
+        validation_num_episodes: int = 0,
+        validation_seed: int = 42,
+        validation_split: str = "train",
         local_rank=0, world_size=1, num_workers=8,
         seed=42,
         **kwargs
@@ -180,6 +183,9 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
         self.num_workers = num_workers
 
         self.initial_seed = seed
+        self.validation_num_episodes = validation_num_episodes
+        self.validation_seed = validation_seed
+        self.validation_split = validation_split
         self.chunk_size = 1000
         self.history_num = history_num
         self.num_used_episodes_per_task = num_used_episodes_per_task or [-1] * len(dataset_path_list)
@@ -314,6 +320,7 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
         
         self.logger.info(f"Filtering episodes for sampling...")
         selected_parquet_paths_map = self._filter_dataset_episodes(dataset_path_list)
+        selected_parquet_paths_map = self._apply_validation_episode_split(selected_parquet_paths_map)
         
         self.logger.info(f"Preparing sample index from filtered data...")
         self.all_steps = self._prepare_sample_index(selected_parquet_paths_map)
@@ -329,6 +336,47 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
         
     def __len__(self):
         return len(self.all_steps)
+
+    def _apply_validation_episode_split(self, selected_paths_map: Dict[str, List[Tuple[Path, int]]]) -> Dict[str, List[Tuple[Path, int]]]:
+        if self.validation_num_episodes <= 0:
+            return selected_paths_map
+
+        if self.validation_split not in ("train", "val"):
+            raise ValueError(f"validation_split must be 'train' or 'val', got {self.validation_split}")
+
+        flat_episodes = [
+            (sub_dataset_name, episode_info)
+            for sub_dataset_name, episode_infos in selected_paths_map.items()
+            for episode_info in episode_infos
+        ]
+        total_episodes = len(flat_episodes)
+        if total_episodes == 0:
+            return selected_paths_map
+        if self.validation_num_episodes >= total_episodes:
+            raise ValueError(
+                f"validation_num_episodes ({self.validation_num_episodes}) must be smaller than "
+                f"the number of selected episodes ({total_episodes})."
+            )
+
+        rng = random.Random(self.validation_seed)
+        val_indices = set(rng.sample(range(total_episodes), self.validation_num_episodes))
+        split_paths_map = {sub_dataset_name: [] for sub_dataset_name in selected_paths_map}
+
+        for idx, (sub_dataset_name, episode_info) in enumerate(flat_episodes):
+            use_episode = idx in val_indices if self.validation_split == "val" else idx not in val_indices
+            if use_episode:
+                split_paths_map[sub_dataset_name].append(episode_info)
+
+        split_episode_count = sum(len(episode_infos) for episode_infos in split_paths_map.values())
+
+        if self.local_rank == 0:
+            self.logger.info(
+                f"Validation episode split '{self.validation_split}': {split_episode_count} / {total_episodes} "
+                f"episodes (validation_num_episodes={self.validation_num_episodes}, "
+                f"validation_seed={self.validation_seed})."
+            )
+
+        return split_paths_map
 
     def _load_episode_info(self, dataset_path_list: List[str]) -> dict:
         """
@@ -1220,6 +1268,3 @@ class LeRobotIterableDataset(torch.utils.data.IterableDataset):
                 packet['num_tokens'] += 1
                 #breakpoint()
                 yield packet
-
-
-

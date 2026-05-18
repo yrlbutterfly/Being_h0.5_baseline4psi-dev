@@ -14,7 +14,7 @@ DATASET_REGISTRY = {
 DATASET_INFO = {
     'psi_robot_posttrain': {
         'psi_debug': {
-            'dataset_path': r"C:\Users\rovanji\Desktop\debug",
+            'dataset_path': "/share_data/yeyuyao/beingh0.5_data/Place_object_into_box",
             'embodiment': 'PSI_ROBOT',
             'embodiment_tag': 'psi_robot',
             'subtask': 'psi_debug',
